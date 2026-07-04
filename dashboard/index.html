@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Job Queue Dashboard</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; padding: 24px; }
+    h1 { margin-bottom: 16px; font-size: 24px; color: #1a1a1a; }
+    .stats-bar { display: flex; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+    .stat-card { background: #fff; border-radius: 8px; padding: 16px 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); flex: 1; min-width: 120px; text-align: center; }
+    .stat-card .value { font-size: 28px; font-weight: 700; margin-bottom: 4px; }
+    .stat-card .label { font-size: 12px; text-transform: uppercase; color: #666; letter-spacing: 0.5px; }
+    .stat-card.total .value { color: #333; }
+    .stat-card.running .value { color: #f0ad4e; }
+    .stat-card.failed .value { color: #d9534f; }
+    .stat-card.rate .value { color: #5cb85c; }
+    .actions { margin-bottom: 16px; display: flex; gap: 8px; }
+    .btn { padding: 8px 16px; border: none; border-radius: 6px; font-size: 14px; cursor: pointer; color: #fff; font-weight: 500; }
+    .btn-warning { background: #f0ad4e; }
+    .btn-warning:hover { background: #ec971f; }
+    .btn-danger { background: #d9534f; }
+    .btn-danger:hover { background: #c9302c; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+    th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid #eee; font-size: 13px; }
+    th { background: #fafafa; font-weight: 600; color: #555; text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
+    tr:hover { background: #f8f9fa; }
+    tr.completed { background: #d4edda; }
+    tr.running { background: #fff3cd; }
+    tr.failed, tr.dead { background: #f8d7da; }
+    tr.pending { background: #e2e3e5; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; text-transform: uppercase; }
+    .pill-completed { background: #5cb85c; color: #fff; }
+    .pill-running { background: #f0ad4e; color: #fff; }
+    .pill-failed { background: #d9534f; color: #fff; }
+    .pill-dead { background: #333; color: #fff; }
+    .pill-pending { background: #6c757d; color: #fff; }
+    .mono { font-family: 'SFMono-Regular', Consolas, monospace; font-size: 11px; color: #666; }
+    .error-text { color: #d9534f; font-size: 11px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .last-updated { margin-top: 12px; font-size: 12px; color: #999; }
+  </style>
+</head>
+<body>
+  <h1>Job Queue Dashboard</h1>
+
+  <div class="stats-bar">
+    <div class="stat-card total"><div class="value" id="stat-total">0</div><div class="label">Total Jobs</div></div>
+    <div class="stat-card running"><div class="value" id="stat-running">0</div><div class="label">Running</div></div>
+    <div class="stat-card failed"><div class="value" id="stat-failed">0</div><div class="label">Failed / Dead</div></div>
+    <div class="stat-card rate"><div class="value" id="stat-rate">0%</div><div class="label">Success Rate</div></div>
+  </div>
+
+  <div class="actions">
+    <button class="btn btn-warning" id="btn-retry">Retry Dead</button>
+    <button class="btn btn-danger" id="btn-purge">Purge Completed</button>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Type</th>
+        <th>Priority</th>
+        <th>Attempts</th>
+        <th>Status</th>
+        <th>Error</th>
+        <th>Created</th>
+      </tr>
+    </thead>
+    <tbody id="job-list"></tbody>
+  </table>
+
+  <div class="last-updated" id="last-updated"></div>
+
+  <script>
+    const PRIORITY_LABELS = { 1: 'critical', 2: 'high', 3: 'normal', 4: 'low' }
+
+    function statusPill(status) {
+      return `<span class="pill pill-${status}">${status}</span>`
+    }
+
+    function escapeHtml(text) {
+      if (!text) return ''
+      return text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    }
+
+    async function fetchJobs() {
+      try {
+        const [jobsRes, statsRes] = await Promise.all([
+          fetch('/jobs'),
+          fetch('/stats')
+        ])
+        const jobs = await jobsRes.json()
+        const stats = await statsRes.json()
+        render(jobs, stats)
+      } catch (err) {
+        console.error('Failed to fetch:', err)
+      }
+    }
+
+    function render(jobs, stats) {
+      document.getElementById('stat-total').textContent = stats.total
+      document.getElementById('stat-running').textContent = stats.counts.running
+      document.getElementById('stat-failed').textContent = (stats.counts.failed + stats.counts.dead)
+      const totalFinished = stats.counts.completed + stats.counts.failed + stats.counts.dead
+      const rate = totalFinished > 0
+        ? ((stats.counts.completed / totalFinished) * 100).toFixed(1) + '%'
+        : '0%'
+      document.getElementById('stat-rate').textContent = rate
+
+      const tbody = document.getElementById('job-list')
+      tbody.innerHTML = jobs.map(job => {
+        const date = new Date(job.created_at + 'Z')
+        return `<tr class="${job.status}">
+          <td class="mono">${escapeHtml(job.id.substring(0, 8))}</td>
+          <td>${escapeHtml(job.type)}</td>
+          <td>${escapeHtml(PRIORITY_LABELS[job.priority] || job.priority)}</td>
+          <td>${job.attempts}/${job.max_attempts}</td>
+          <td>${statusPill(job.status)}</td>
+          <td class="error-text">${escapeHtml(job.last_error || '')}</td>
+          <td class="mono">${date.toLocaleString()}</td>
+        </tr>`
+      }).join('')
+
+      document.getElementById('last-updated').textContent =
+        'Last updated: ' + new Date().toLocaleTimeString()
+    }
+
+    document.getElementById('btn-retry').addEventListener('click', async () => {
+      document.getElementById('btn-retry').disabled = true
+      await fetch('/retry-dead', { method: 'POST' })
+      document.getElementById('btn-retry').disabled = false
+      fetchJobs()
+    })
+
+    document.getElementById('btn-purge').addEventListener('click', async () => {
+      document.getElementById('btn-purge').disabled = true
+      await fetch('/purge-completed', { method: 'POST' })
+      document.getElementById('btn-purge').disabled = false
+      fetchJobs()
+    })
+
+    fetchJobs()
+    setInterval(fetchJobs, 3000)
+  </script>
+</body>
+</html>
